@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -475,6 +476,7 @@ type legacyQUICConfig struct {
 	earlyCalls  int
 	lastTimeout time.Duration
 	lastGSO     bool
+	err         error
 }
 
 func (c *legacyQUICConfig) HandshakeTimeout() time.Duration {
@@ -485,6 +487,9 @@ func (c *legacyQUICConfig) Dial(_ context.Context, _ net.Conn, config *quic.Conf
 	c.dialCalls++
 	c.lastTimeout = config.HandshakeIdleTimeout
 	c.lastGSO = config.DisableGSO
+	if c.err != nil {
+		return nil, c.err
+	}
 	return nil, errors.New("legacy dial stub")
 }
 
@@ -492,6 +497,9 @@ func (c *legacyQUICConfig) DialEarly(_ context.Context, _ net.Conn, config *quic
 	c.earlyCalls++
 	c.lastTimeout = config.HandshakeIdleTimeout
 	c.lastGSO = config.DisableGSO
+	if c.err != nil {
+		return nil, c.err
+	}
 	return nil, errors.New("legacy early dial stub")
 }
 
@@ -516,6 +524,9 @@ func (c *optionsQUICConfig) DialWithOptions(_ context.Context, conn net.Conn, co
 	c.lastTimeout = config.HandshakeIdleTimeout
 	c.lastGSO = config.DisableGSO
 	c.lastConn = conn
+	if c.err != nil {
+		return nil, c.err
+	}
 	return nil, errors.New("options dial stub")
 }
 
@@ -693,5 +704,109 @@ func TestDialWithOptionsValidationAndDispatch(t *testing.T) {
 	}
 	if _, ok := optCfg.lastConn.(quic.IOActivityConn); !ok {
 		t.Fatalf("expected wrapped conn to preserve quic.IOActivityConn, got %T", optCfg.lastConn)
+	}
+}
+
+func TestDialWithOptionsWrapError(t *testing.T) {
+	udpConn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	localZeroStreamErr := &quic.StreamError{StreamID: 1, ErrorCode: 0, Remote: false}
+	remoteZeroStreamErr := &quic.StreamError{StreamID: 2, ErrorCode: 0, Remote: true}
+	localNonZeroStreamErr := &quic.StreamError{StreamID: 3, ErrorCode: 42, Remote: false}
+	remoteNonZeroStreamErr := &quic.StreamError{StreamID: 4, ErrorCode: 42, Remote: true}
+
+	cases := []struct {
+		name           string
+		inputErr       error
+		wantNetClosed  bool
+		wantEOF        bool
+		wantStreamCode *quic.StreamErrorCode
+	}{
+		{
+			name:          "ErrStreamClosed",
+			inputErr:      quic.ErrStreamClosed,
+			wantNetClosed: true,
+			wantEOF:       false,
+		},
+		{
+			name:           "LocalZeroStreamError",
+			inputErr:       localZeroStreamErr,
+			wantNetClosed:  true,
+			wantEOF:        true,
+			wantStreamCode: &localZeroStreamErr.ErrorCode,
+		},
+		{
+			name:           "RemoteZeroStreamError",
+			inputErr:       remoteZeroStreamErr,
+			wantNetClosed:  true,
+			wantEOF:        false,
+			wantStreamCode: &remoteZeroStreamErr.ErrorCode,
+		},
+		{
+			name:           "LocalNonZeroStreamError",
+			inputErr:       localNonZeroStreamErr,
+			wantNetClosed:  false,
+			wantEOF:        false,
+			wantStreamCode: &localNonZeroStreamErr.ErrorCode,
+		},
+		{
+			name:           "RemoteNonZeroStreamError",
+			inputErr:       remoteNonZeroStreamErr,
+			wantNetClosed:  false,
+			wantEOF:        false,
+			wantStreamCode: &remoteNonZeroStreamErr.ErrorCode,
+		},
+	}
+
+	paths := []struct {
+		name  string
+		makeC func(err error) aTLS.Config
+		opts  DialOptions
+	}{
+		{
+			name:  "LegacyDial",
+			makeC: func(err error) aTLS.Config { return &legacyQUICConfig{err: err} },
+			opts:  DialOptions{Early: false},
+		},
+		{
+			name:  "LegacyDialEarly",
+			makeC: func(err error) aTLS.Config { return &legacyQUICConfig{err: err} },
+			opts:  DialOptions{Early: true},
+		},
+		{
+			name:  "DialOptionsConfig",
+			makeC: func(err error) aTLS.Config { return &optionsQUICConfig{legacyQUICConfig: legacyQUICConfig{err: err}} },
+			opts:  DialOptions{Early: true, ConnectionIDLength: 20},
+		},
+	}
+
+	for _, path := range paths {
+		for _, tc := range cases {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				_, dialErr := DialWithOptions(t.Context(), udpConn, path.makeC(tc.inputErr), &quic.Config{}, nil, path.opts)
+				if dialErr == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if got := errors.Is(dialErr, net.ErrClosed); got != tc.wantNetClosed {
+					t.Fatalf("errors.Is(err, net.ErrClosed) = %v, want %v (err=%v)", got, tc.wantNetClosed, dialErr)
+				}
+				if got := errors.Is(dialErr, io.EOF); got != tc.wantEOF {
+					t.Fatalf("errors.Is(err, io.EOF) = %v, want %v (err=%v)", got, tc.wantEOF, dialErr)
+				}
+				if !errors.Is(dialErr, tc.inputErr) {
+					t.Fatalf("expected wrapped error to preserve original error %v, got %v", tc.inputErr, dialErr)
+				}
+				if tc.wantStreamCode != nil {
+					var gotStreamErr *quic.StreamError
+					if !errors.As(dialErr, &gotStreamErr) || gotStreamErr.ErrorCode != *tc.wantStreamCode {
+						t.Fatalf("errors.As(*quic.StreamError) = (%v, %v), want code %v", gotStreamErr != nil, gotStreamErr, *tc.wantStreamCode)
+					}
+				}
+			})
+		}
 	}
 }
